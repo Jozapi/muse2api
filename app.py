@@ -451,11 +451,12 @@ def _renew_and_persist(acc_id: str, wake_vm: bool = True, force: bool = False) -
         int(engine._last_http_renew.get(acc_id, 0)),
     )
     if (not force and acc.get("ok") is True and (now - last_sync) < 600
-            and not needs_one_tap_renewal(acc["cookies"], acc.get("cookies_exp"), now)):
+            and (engine.one_tap_backoff(acc_id)
+                 or not needs_one_tap_renewal(acc["cookies"], acc.get("cookies_exp"), now))):
         engine._last_http_renew[acc_id] = last_sync
         return acc
     try:
-        res = engine.renew_session_http(acc["cookies"], acc.get("cookies_exp"), wake_vm=wake_vm,
+        res = engine.renew_session_http(acc["cookies"], acc.get("cookies_exp"), wake_vm=wake_vm, account_id=acc_id,
                                         **({"proxy": _account_proxy(acc)} if _account_proxy(acc) else {}))
         engine._last_http_renew[acc_id] = now
         if res.get("cookies"):
@@ -3101,7 +3102,7 @@ def _probe_account_sync(aid: str, check_quota: bool = False) -> dict:
         with _account_operation(aid) as acc:
             if not acc.get("cookies"):
                 return {"ok": False, "id": aid, "label": acc.get("label", aid), "error": "账号无有效 cookie"}
-            res = engine.renew_session_http(acc["cookies"], acc.get("cookies_exp"), wake_vm=True,
+            res = engine.renew_session_http(acc["cookies"], acc.get("cookies_exp"), wake_vm=True, account_id=aid,
                                             **({"proxy": _account_proxy(acc)} if _account_proxy(acc) else {}))
             store.update_account(
                 aid,
@@ -3177,7 +3178,7 @@ async def run_keepalive_all(force: bool = False) -> dict:
                 needs_run = (
                     force
                     or not last_ka
-                    or bool(a.get("one_tap_due"))
+                    or (a.get("one_tap_due") and not engine.one_tap_backoff(aid))
                     or ((now - last_ka) > 6 * 3600 and
                         (not exp_at or exp_at - now < 36 * 3600 or
                          a.get("ok") is not True))

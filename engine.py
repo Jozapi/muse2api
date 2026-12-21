@@ -434,6 +434,9 @@ def _open_public_ref_image(url: str):
     raise urllib.error.URLError("参考图重定向次数过多")
 
 
+_one_tap_failures: dict[str, float] = {}
+
+
 class MuseEngine:
     def __init__(self, cfg):
         self.cfg = cfg
@@ -836,15 +839,20 @@ class MuseEngine:
                 raise MuseGenerationError("One-Tap /saved-accounts 返回非 JSON") from None
             saved_accounts = j_saved.get("saved_accounts") if isinstance(j_saved, dict) else None
 
+        if not isinstance(saved_accounts, list):
+            raise MuseGenerationError("One-Tap /saved-accounts 未返回有效列表")
         candidate = next(
-            (item for item in (saved_accounts or [])
+            (item for item in saved_accounts
              if isinstance(item, dict)
              and isinstance(item.get("saved_account_id"), str)
-             and item["saved_account_id"]
+             and item["saved_account_id"].strip()
              and item.get("one_tap_available", True) is not False),
             None,
         )
         if not candidate:
+            if any(not isinstance(item, dict) or item.get("one_tap_available") is not False
+                   for item in saved_accounts):
+                raise MuseGenerationError("One-Tap 免密卡片格式异常")
             raise MuseAuthError("One-Tap 免密卡片不可用或已失效，请在官网重新登录一次")
 
         r_login = _post_native(
@@ -853,8 +861,10 @@ class MuseEngine:
             csrf_token=csrf,
             timeout=20,
         )
-        if r_login.status_code not in (200, 201, 302, 303):
+        if r_login.status_code in (401, 403):
             raise MuseAuthError(f"One-Tap 免密续签被拒 (HTTP {r_login.status_code})")
+        if r_login.status_code not in (200, 201, 302, 303):
+            raise MuseGenerationError(f"One-Tap /one-tap-login 返回 HTTP {r_login.status_code}")
         if r_login.status_code in (200, 201):
             try:
                 j_login = r_login.json()
@@ -869,7 +879,7 @@ class MuseEngine:
                     raise MuseAuthError("账号需在官网确认重新激活 (reactivation_required)")
 
         if not flow_jar.get("hatch_sess"):
-            raise MuseAuthError("One-Tap 免密续签未下发新 hatch_sess")
+            raise MuseGenerationError("One-Tap 免密续签未下发新 hatch_sess")
 
         merged_cookies = {
             **{k: v for k, v in base_cookies.items() if k not in EPHEMERAL_AUTH_COOKIES},
@@ -896,9 +906,20 @@ class MuseEngine:
             return MuseEngine._renew_one_tap_with_proxy(cookies, expires, proxy, proxy_options)
 
     @staticmethod
+    def one_tap_backoff(account_id: str | None) -> bool:
+        failed = _one_tap_failures.get(account_id) if account_id else None
+        if failed is None:
+            return False
+        try:
+            seconds = int(os.getenv("MUSE2API_ONE_TAP_BACKOFF_SECONDS", "1800"))
+        except ValueError:
+            seconds = 1800
+        return time.monotonic() - failed < seconds
+
+    @staticmethod
     def renew_session_http(cookies: dict, expires: dict | None = None,
                            wake_vm: bool = True, proxy: dict | None = None,
-                           allow_one_tap: bool = True) -> dict:
+                           allow_one_tap: bool = True, account_id: str | None = None) -> dict:
         """双层静默保活续签：
         1. 当 hatch_sess(<15d) / device(<15d) / one_tap(<30d) 进入续签窗口，或 /api/session 返回 401 时，
            自动调用原生 One-Tap 免密协议续签 hatch_sess (+30d) 与 __Host-hatch_one_tap (+90d)；
@@ -912,11 +933,30 @@ class MuseEngine:
             one_tap_pruned = False
             one_tap_attempted = False
 
+            backing_off = allow_one_tap and MuseEngine.one_tap_backoff(account_id)
+            allow_one_tap = allow_one_tap and not backing_off
+            transient_failure = False
+
+            def _try_one_tap():
+                nonlocal transient_failure
+                try:
+                    result = MuseEngine._renew_one_tap_with_proxy(
+                        cur_cookies, cur_exp, proxy, proxy_options)
+                except MuseAuthError:
+                    raise
+                except Exception:
+                    transient_failure = True
+                    if account_id:
+                        _one_tap_failures[account_id] = time.monotonic()
+                    raise
+                if account_id:
+                    _one_tap_failures.pop(account_id, None)
+                return result
+
             if allow_one_tap and MuseEngine.needs_one_tap_renewal(cur_cookies, cur_exp):
                 one_tap_attempted = True
                 try:
-                    ot_res = MuseEngine._renew_one_tap_with_proxy(
-                        cur_cookies, cur_exp, proxy, proxy_options)
+                    ot_res = _try_one_tap()
                     cur_cookies = ot_res["cookies"]
                     cur_exp = ot_res["cookies_exp"]
                     one_tap_renewed = True
@@ -967,8 +1007,7 @@ class MuseEngine:
             if r.status_code == 401 and allow_one_tap and not one_tap_attempted and cur_cookies.get(ONE_TAP_COOKIE):
                 one_tap_attempted = True
                 try:
-                    ot_res = MuseEngine._renew_one_tap_with_proxy(
-                        cur_cookies, cur_exp, proxy, proxy_options)
+                    ot_res = _try_one_tap()
                     cur_cookies = ot_res["cookies"]
                     cur_exp = ot_res["cookies_exp"]
                     one_tap_renewed = True
@@ -983,6 +1022,8 @@ class MuseEngine:
                     log.warning("【One-Tap 401 自愈】免密重登未通过: %s", ot_exc)
 
             if r.status_code == 401:
+                if transient_failure or (backing_off and cur_cookies.get(ONE_TAP_COOKIE)):
+                    raise MuseGenerationError("/api/session HTTP 401，One-Tap 暂时不可用，请稍后重试")
                 raise MuseAuthError("会话认证失败 (/api/session HTTP 401)，请在官网确认登录后重新导入 cookie")
             if r.status_code != 200:
                 hint = ("访问被拒绝，请检查服务器出口/地区/访问限制；不能据此判定 Cookie 失效"
@@ -1265,7 +1306,7 @@ class MuseEngine:
         now_ts = time.time()
         if not account_id or (now_ts - last_map.get(account_id, 0) > 600):
             try:
-                renewed = self.renew_session_http(cookies, expires, wake_vm=True,
+                renewed = self.renew_session_http(cookies, expires, wake_vm=True, account_id=account_id,
                                                   **({"proxy": proxy} if proxy else {}))
                 if renewed.get("cookies"):
                     cookies = renewed["cookies"]

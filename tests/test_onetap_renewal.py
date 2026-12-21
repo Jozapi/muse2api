@@ -9,6 +9,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import pytest
 import requests
 from urllib3.response import HTTPHeaderDict
 
@@ -215,6 +216,82 @@ def test_issue84_two_stage_renavigate_and_issue85_multistage_stream():
     with patch.object(eng2, "_poll_chat", side_effect=lambda: next(poll_iter, (1, "我先查一下记录…\n排查完毕：一切正常。", False))),          patch.object(eng2, "_send"),          patch("time.sleep", return_value=None):
         joined = "".join(eng2._chat_stream_turn("帮我排查", 30, None))
     assert "排查完毕：一切正常。" in joined, joined
+
+
+def test_one_tap_prunes_only_definitive_rejections():
+    now = int(time.time())
+    card = {"saved_accounts": [{"saved_account_id": "fixture"}]}
+    cases = [
+        (card, status, {}, False) for status in (400, 408, 429, 500, 503, 200, 302)
+    ] + [
+        (card, 401, {}, True), (card, 403, {}, True),
+        (card, 200, {"one_tap": "unavailable"}, True),
+        (card, 200, {"registration_state": "two_factor_required"}, True),
+        (card, 200, {"reactivation_required": True}, True),
+        ({"saved_accounts": []}, None, {}, True),
+        ({"saved_accounts": [{"one_tap_available": False}]}, None, {}, True),
+        ({}, None, {}, False), ({"saved_accounts": [{}]}, None, {}, False),
+    ]
+    for saved, status, body, prune in cases:
+        responses = [make_raw_response(200, {"csrf_token": "fixture"}, []),
+                     make_raw_response(200, saved, [])]
+        if status:
+            responses.append(make_raw_response(status, body, []))
+        with patch("requests.post", side_effect=responses) as post, \
+             patch("requests.get", return_value=make_raw_response(200, {"status": "assigned"}, [])):
+            result = app.engine.renew_session_http(
+                {"hatch_sess": "fixture", ONE_TAP_COOKIE: "fixture"},
+                {ONE_TAP_COOKIE: now + 3600}, wake_vm=False)
+        assert post.call_count == len(responses)
+        for field in ("cookies", "cookies_exp"):
+            assert (ONE_TAP_COOKIE not in result[field]) == prune, (status, field)
+
+
+def test_one_tap_backoff_shared_by_requests_and_keepalive(monkeypatch):
+    now = int(time.time())
+    aid = "backoff-test"
+    acc = dict(id=aid, ok=True, synced_at=now, last_keepalive=now, one_tap_due=True,
+               cookies={"hatch_sess": "fixture", ONE_TAP_COOKIE: "fixture"},
+               cookies_exp={ONE_TAP_COOKIE: now + 3600})
+    failures = {}
+    monkeypatch.setattr(engine_mod, "_one_tap_failures", failures)
+    monkeypatch.setattr(app.engine, "_last_http_renew", {})
+    monkeypatch.setenv("MUSE2API_ONE_TAP_BACKOFF_SECONDS", "60")
+    success = dict(cookies=acc["cookies"], cookies_exp=acc["cookies_exp"])
+    with patch.object(app.store, "get_account", return_value=acc), \
+         patch.object(app.store, "list_accounts", return_value=[acc]), \
+         patch.object(app.store, "update_account"), patch.object(app.store, "touch_keepalive"), \
+         patch.object(engine_mod.MuseEngine, "_renew_one_tap_with_proxy",
+                      side_effect=[engine_mod.MuseGenerationError("temporary"), success]) as attempt, \
+         patch("requests.get", return_value=make_raw_response(200, {"status": "assigned"}, [])) as fetch:
+        app._renew_and_persist(aid)
+        assert app.engine.one_tap_backoff(aid) and not app.engine.one_tap_backoff("other")
+        app._renew_and_persist(aid)
+        assert fetch.call_count == 1
+        assert asyncio.run(app.run_keepalive_all())["refreshed_count"] == 0
+        app._renew_and_persist(aid, force=True)
+        assert fetch.call_count == 2 and attempt.call_count == 1
+        acc["last_keepalive"] = now - 7 * 3600
+        with patch.object(app.asyncio, "sleep", return_value=None):
+            summary = asyncio.run(app.run_keepalive_all())
+        assert summary["refreshed"][0]["ok"]
+        assert fetch.call_count == 3 and attempt.call_count == 1
+        failures[aid] -= 61
+        app._renew_and_persist(aid)
+        assert attempt.call_count == 2 and aid not in failures
+
+
+def test_reactive_one_tap_backoff_does_not_invalidate_account(monkeypatch):
+    monkeypatch.setattr(engine_mod, "_one_tap_failures", {})
+    monkeypatch.setenv("MUSE2API_ONE_TAP_BACKOFF_SECONDS", "1800")
+    with patch.object(engine_mod.MuseEngine, "_renew_one_tap_with_proxy",
+                      side_effect=engine_mod.MuseGenerationError("temporary")) as attempt, \
+         patch("requests.get", return_value=make_raw_response(401, {}, [])) as fetch:
+        for _ in range(2):
+            with pytest.raises(engine_mod.MuseGenerationError):
+                app.engine.renew_session_http(
+                    {"hatch_sess": "fixture", ONE_TAP_COOKIE: "fixture"}, account_id="reactive")
+        assert fetch.call_count == 2 and attempt.call_count == 1
 
 
 if __name__ == "__main__":
