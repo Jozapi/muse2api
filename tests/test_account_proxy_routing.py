@@ -122,8 +122,9 @@ acc["ok"] = None
 with patch.object(app, "_renew_and_persist", side_effect=app.MuseProxyError("fixture proxy unavailable")), \
      patch.object(app.engine, "generate") as generate:
     try:
+        # The only account is excluded on retry. Bound the separate queue wait in this fixture.
         app._run_generation_locked("fixture", "image", 10, account_id=aid,
-                                   deadline=app.time.monotonic() + 10)
+                                   deadline=app.time.monotonic() + 10, queue_timeout=1)
     except app.MuseProxyError:
         pass
     else:

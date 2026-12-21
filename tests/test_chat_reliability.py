@@ -3,7 +3,7 @@
 1. Stop 按钮还在（助手仍在计划/调用工具/吐字）时绝不提前把中间状态当成最终回覆，
    不管它看起来多"稳定"——旧逻辑在 has_stop 时允许等到 stable>=80（约 5s）就提前
    返回，模型先吐一句计划、再跑 >5s 工具调用时就会把计划句子当成答案返回。
-2. Stop 按钮消失后，气泡数与文字都要稳定 MUSE_CHAT_STABLE_SECONDS 秒（默认 1.5s，
+2. Stop 按钮消失后，气泡数与文字都要稳定 MUSE_CHAT_STABLE_SECONDS 秒（默认 3.0s，
    可调）才算结束，这样"计划之后另开一个新气泡才出现最终答案"的情况也能等到。
 3. muse.ai 把失败渲染成看起来正常的助手气泡文字时（而不是 HTTP 错误），要判定为
    生成失败并在吐出任何内容前抛出，好让 app.py 的重试/换号路径接管，不会 200。
@@ -94,10 +94,14 @@ class CompletionTimingTests(unittest.TestCase):
         都不该提前结束；一旦 Stop 消失并稳定住，才用那份文字结束。"""
         frames = (
             [(1, "草稿", True)] * 150        # 9s 模拟时间
-            + [(1, "草稿", False)] * 30       # Stop 消失后稳定 30*0.06=1.8s（> 默认 1.5s）
+            + [(1, "草稿", False)] * 60       # Stop 消失后稳定 60*0.06=3.6s（> 默认 3.0s）
         )
         reply = fake_engine_seq(frames).chat({}, "prompt")
         self.assertEqual(reply, "草稿")
+
+    def test_tool_pause_longer_than_90_seconds_waits_for_final_bubble(self):
+        frames = [(1, "草稿", True)] * 1600 + [(2, "正式答案", False)]
+        self.assertEqual(fake_engine_seq(frames, chat_timeout=120).chat({}, "prompt"), "正式答案")
 
     def test_multiple_new_boxes_after_stop_disappears_take_the_last_one(self):
         """Stop 消失的同一时刻又跳出一个新气泡（agent 气泡数继续变化）：
